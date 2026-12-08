@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Attend que toutes les sessions Claude Code aient fini de travailler.
+
+Prévu pour tourner sous systemd-inhibit : le verrou anti-veille dure
+exactement aussi longtemps que ce script.
+
+  systemd-run --user --unit=inhibit-agents \
+      systemd-inhibit --who=claude-agents --why="Agents Claude en cours" \
+      --what=idle:sleep:handle-lid-switch --mode=block \
+      python3 -I ~/.local/bin/attendre-agents [--exclude-job <jobId>]
+
+Lancé automatiquement par le hook UserPromptSubmit ~/.local/bin/hook-inhibit-agents.
+
+Une session compte comme « au travail » si l'un de ces signaux est présent :
+  - ~/.claude/sessions/<pid>.json : status "busy" (un tour est en cours, ou un
+    sous-agent de fond tourne : vérifié le 08/12/2026) ou "shell" (tour fini mais
+    une commande de fond tourne, ex. un entraînement) ;
+  - ~/.claude/jobs/<jobId>/state.json (agents en arrière-plan seulement) :
+    tempo "active", inFlight.tasks > 0 (sous-agent, workflow, commande…), ou
+    inFlight.wake présent (prochain réveil d'un /loop).
+"waiting" (attend l'utilisateur) et "idle" ne comptent pas. Le champ state du
+job n'est plus utilisé : il est deviné à partir du texte du dernier message et
+un « working » peut y rester sans que rien ne tourne.
+Une tâche de fond oubliée garde l'ordi éveillé : pas de durée maximale, voulu.
+Non vérifié : un /loop dans une session de terminal (pas de fichier de job)
+est probablement « idle » entre deux réveils, donc non compté.
+
+Le script se termine après --grace secondes (60 par défaut) sans aucune session
+au travail, en relisant tout toutes les --interval secondes (10 par défaut).
+Ton prochain message à Claude relance le verrou via le hook. Avec --also-stop PID:STARTTIME,
+il arrête aussi, à ce moment-là, un autre `systemd-inhibit ... sleep infinity`
+(en tuant son `sleep`).
+
+  --once : affiche la classification une fois et quitte (essai à blanc).
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SESSIONS = HOME / ".claude" / "sessions"
+JOBS = HOME / ".claude" / "jobs"
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def proc_starttime(pid):
+    """Champ 22 de /proc/<pid>/stat (instant de démarrage), ou None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # comm peut contenir des espaces : on coupe après la dernière ')'.
+    rest = raw[raw.rfind(")") + 2:].split()
+    return rest[19]  # champ 3 -> index 0, donc champ 22 -> index 19
+
+
+def proc_cmdline(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+    except OSError:
+        return None
+
+
+def job_info(job_id):
+    try:
+        j = json.loads((JOBS / job_id / "state.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return j if isinstance(j, dict) else None
+
+
+def job_signals(j):
+    """(description courte, liste des signaux de travail) pour un state.json de job."""
+    if j is None:
+        return None, []
+    signals = []
+    if j.get("tempo") == "active":
+        signals.append("tempo=active")
+    inflight = j.get("inFlight") or {}
+    tasks = inflight.get("tasks") or 0
+    if isinstance(tasks, int) and tasks > 0:
+        kinds = ",".join(inflight.get("kinds") or []) or "?"
+        signals.append(f"{tasks} tâche(s) {kinds}")
+    wake = inflight.get("wake")
+    if isinstance(wake, dict):
+        at = wake.get("at")
+        if isinstance(at, (int, float)):
+            at = time.strftime("%H:%M", time.localtime(at / 1000 if at > 1e11 else at))
+        signals.append(f"réveil {at or '?'}")
+    desc = f"{j.get('state')}/{j.get('tempo')}"
+    return desc, signals
+
+
+def classify(exclude_jobs, exclude_pids):
+    """Renvoie une liste de (nom, statut, description du job, au_travail)."""
+    rows = []
+    for f in sorted(SESSIONS.glob("*.json")):
+        try:
+            s = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        pid = s.get("pid")
+        if not isinstance(pid, int):
+            continue
+        if pid in exclude_pids or s.get("jobId") in exclude_jobs:
+            continue
+        if s.get("spare"):
+            continue
+        st = proc_starttime(pid)
+        if st is None or (s.get("procStart") and str(s["procStart"]) != st):
+            continue  # processus mort ou pid réutilisé
+        status = s.get("status")
+        jdesc, signals = job_signals(job_info(s["jobId"]) if s.get("jobId") else None)
+        if status in ("busy", "shell"):
+            signals.insert(0, f"status={status}")
+        if signals:
+            jdesc = f"{jdesc or '-'} ← {' + '.join(signals)}"
+        name = s.get("name") or s.get("sessionId", "?")[:8]
+        label = f"{name} [{s.get('jobId') or s.get('kind')}/{pid}]"
+        rows.append((label, status, jdesc, bool(signals)))
+    return rows
+
+
+def stop_other(spec):
+    """Arrête un `systemd-inhibit ... sleep infinity` identifié par PID:STARTTIME."""
+    pid_s, _, start = spec.partition(":")
+    pid = int(pid_s)
+    if proc_starttime(pid) != start:
+        log(f"inhibiteur {pid} déjà parti (ou pid réutilisé) : rien à faire")
+        return
+    cmd = proc_cmdline(pid) or []
+    if not cmd or os.path.basename(cmd[0].decode()) != "systemd-inhibit":
+        log(f"pid {pid} n'est plus systemd-inhibit : on n'y touche pas")
+        return
+    killed = False
+    for child in Path("/proc").iterdir():
+        if not child.name.isdigit():
+            continue
+        try:
+            stat = (child / "stat").read_text()
+        except OSError:
+            continue
+        ppid = stat[stat.rfind(")") + 2:].split()[1]
+        if ppid == str(pid) and proc_cmdline(int(child.name)) == [b"sleep", b"infinity"]:
+            os.kill(int(child.name), signal.SIGTERM)
+            log(f"inhibiteur {pid} : son sleep {child.name} arrêté")
+            killed = True
+    if not killed:
+        log(f"inhibiteur {pid} : aucun 'sleep infinity' enfant trouvé, on n'y touche pas")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exclude-job", action="append", default=[])
+    ap.add_argument("--exclude-pid", action="append", type=int, default=[])
+    ap.add_argument("--grace", type=int, default=60, help="secondes sans travail avant de relâcher")
+    ap.add_argument("--interval", type=int, default=10, help="secondes entre deux lectures")
+    ap.add_argument("--also-stop", action="append", default=[], metavar="PID:STARTTIME")
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args()
+
+    exclude_pids = set(a.exclude_pid) | {os.getpid()}
+    idle_since = None
+    last_summary = None
+    while True:
+        rows = classify(set(a.exclude_job), exclude_pids)
+        busy = [r for r in rows if r[3]]
+        summary = "; ".join(f"{n}: {st}/{js or '-'}{' *TRAVAIL*' if w else ''}" for n, st, js, w in rows)
+        if a.once:
+            for n, st, js, w in rows:
+                print(f"{'TRAVAIL' if w else 'repos  '}  status={st!s:6} job={js!s:8} {n}")
+            return 0
+        if summary != last_summary:
+            log(summary or "(aucune session)")
+            last_summary = summary
+        now = time.monotonic()
+        if busy:
+            if idle_since is not None:
+                log("reprise du travail : compte à rebours annulé")
+            idle_since = None
+        else:
+            if idle_since is None:
+                idle_since = now
+                log(f"plus aucun agent au travail : relâche dans {a.grace} s si ça dure")
+            elif now - idle_since >= a.grace:
+                log("aucun agent au travail depuis le délai de grâce : fin, verrou relâché")
+                for spec in a.also_stop:
+                    stop_other(spec)
+                return 0
+        time.sleep(a.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

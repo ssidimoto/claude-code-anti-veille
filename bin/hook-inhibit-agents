@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Hook Claude Code « UserPromptSubmit » (déclaré dans ~/.claude/settings.json).
+#
+# À chaque prompt envoyé, pose le verrou anti-veille (unité systemd --user
+# « inhibit-agents » : systemd-inhibit idle:sleep:handle-lid-switch autour de
+# attendre-agents, installé dans le même dossier que ce script) s'il n'est pas
+# déjà posé.
+# Pas besoin de hook Stop : attendre-agents quitte tout seul 60 s après que
+# plus aucune session Claude ne travaille (status busy/shell, ou job avec
+# tempo active, tâches en cours ou réveil /loop prévu), et le verrou tombe
+# avec lui. Une seule unité pour toutes les sessions en parallèle.
+#
+# Règles d'un hook UserPromptSubmit : ne jamais bloquer le prompt (toujours
+# exit 0, jamais 2) et ne rien écrire sur stdout (ce serait ajouté au contexte
+# de Claude). Les échecs vont dans le journal : journalctl --user -t hook-inhibit-agents
+
+[ -t 0 ] || cat >/dev/null   # vide le JSON reçu sur stdin, inutile ici
+exec >/dev/null 2>&1
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+UNIT=inhibit-agents
+systemctl --user is-active --quiet "$UNIT" && exit 0
+
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+WATCHER="$HERE/attendre-agents"
+PYTHON="$(command -v python3 || echo /usr/bin/python3)"
+
+systemctl --user reset-failed "$UNIT"   # une ancienne unité en échec bloquerait le nom
+systemd-run --user --unit="$UNIT" --collect --quiet \
+    systemd-inhibit --who=claude-agents --why="Agents Claude en cours" \
+    --what=idle:sleep:handle-lid-switch --mode=block \
+    "$PYTHON" -I "$WATCHER"
+
+# Deux sessions qui démarrent en même temps : la seconde échoue, c'est normal.
+systemctl --user is-active --quiet "$UNIT" \
+    || logger -t hook-inhibit-agents "impossible de lancer l'unité $UNIT ($WATCHER)"
+exit 0
